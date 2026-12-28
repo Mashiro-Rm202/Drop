@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	minIter = 100_000
+	minIter = 600_000
 	maxIter = 10_000_000
 )
 

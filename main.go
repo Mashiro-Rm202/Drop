@@ -19,6 +19,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -43,12 +44,16 @@ var webRoot embed.FS
 const (
 	version = "2.0.0"
 
-	envelopeMin = 1 + 12 + 16 // version byte + nonce + GCM tag
-	maxTextB64  = 2 << 20     // ~1.4 MB of plaintext
-	maxMetaB64  = 16 << 10
-	maxThumb    = 768 << 10
-	maxTTLDays  = 36500   // 100 years; prevents time.Duration overflow
-	maxSizeMB   = 1 << 30 // 1 PB; prevents int64 shift overflow
+	envelopeMin       = 1 + 12 + 16 // version byte + nonce + GCM tag
+	maxTextB64        = 2 << 20     // ~1.4 MB of plaintext
+	maxMetaB64        = 16 << 10
+	maxThumb          = 768 << 10
+	maxStoreTextBytes = 100 << 20 // guards in-memory JSON store against OOM
+	maxListLimit      = 200
+	maxListBytes      = 32 << 20
+	uploadIdleTTL     = 6 * time.Hour
+	maxTTLDays        = 36500   // 100 years; prevents time.Duration overflow
+	maxSizeMB         = 1 << 30 // 1 PB; prevents int64 shift overflow
 )
 
 type Config struct {
@@ -173,7 +178,7 @@ type App struct {
 	filesDir    string
 	tmpDir      string
 	accountPath string
-	vmu         sync.Mutex
+	vmu         sync.RWMutex
 	accMu       sync.RWMutex
 	account     *Account
 	icons       map[string][]byte
@@ -229,6 +234,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	lock, err := acquireDirLock(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	cleanStaleTemps(cfg.DataDir)
+
 	a := &App{cfg: cfg, hub: NewHub(),
 		filesDir:    filepath.Join(cfg.DataDir, "files"),
 		tmpDir:      filepath.Join(cfg.DataDir, "tmp"),
@@ -247,9 +259,7 @@ func run() error {
 	if a.sess, err = OpenSessions(filepath.Join(cfg.DataDir, "sessions.json")); err != nil {
 		return err
 	}
-	if a.auth, err = NewAuth(filepath.Join(cfg.DataDir, "secret.key")); err != nil {
-		return err
-	}
+	a.auth = NewAuth()
 	a.ups = NewUploads(a.tmpDir)
 	a.icons = buildIcons()
 	if err := a.loadStatic(); err != nil {
@@ -262,27 +272,44 @@ func run() error {
 		slog.Warn("no account yet: run `drop -init` (e.g. docker exec drop /drop -init) to create one")
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	go a.janitor(ctx)
+	go a.janitor(sigCtx)
+
+	reqCtx, cancelReqs := context.WithCancel(context.Background())
+	defer cancelReqs()
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           a.routes(),
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
+		BaseContext:       func(net.Listener) context.Context { return reqCtx },
 	}
+	shutdownDone := make(chan struct{})
 	go func() {
-		<-ctx.Done()
+		defer close(shutdownDone)
+		<-sigCtx.Done()
+		a.hub.CloseAll() // close long-lived SSE streams immediately so Shutdown drains cleanly
 		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		srv.Shutdown(sctx)
+		if serr := srv.Shutdown(sctx); serr != nil {
+			slog.Warn("graceful shutdown", "err", serr)
+		}
+		cancelReqs()
 	}()
 	slog.Info("listening", "addr", cfg.Addr, "data", cfg.DataDir, "version", version)
 	err = srv.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
+		<-shutdownDone
+	} else {
+		stop()
+		cancelReqs()
+	}
 	a.ups.AbortAll()
-	a.sess.Flush()
+	if ferr := a.sess.Flush(); ferr != nil {
+		slog.Warn("flush sessions", "err", ferr)
+	}
 	if !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
@@ -365,6 +392,15 @@ func serverErr(w http.ResponseWriter, op string, err error) {
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, limit int64, v any) bool {
+	ct := r.Header.Get("Content-Type")
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil || mediaType != "application/json" {
+		httpErr(w, http.StatusUnsupportedMediaType, "content-type must be application/json")
+		return false
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(30 * time.Second))
+	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit)).Decode(v); err != nil {
 		httpErr(w, 400, "bad json")
 		return false
@@ -487,8 +523,8 @@ type ctxKey struct{}
 
 func sessOf(r *http.Request) Session { return r.Context().Value(ctxKey{}).(Session) }
 
-func (a *App) setCookie(w http.ResponseWriter, sid string) {
-	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: a.auth.CookieValue(sid), Path: "/",
+func (a *App) setCookie(w http.ResponseWriter, cookieVal string) {
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: cookieVal, Path: "/",
 		MaxAge: int(cookieTTL.Seconds()), HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
 }
 
@@ -497,31 +533,38 @@ func clearCookie(w http.ResponseWriter) {
 }
 
 // authenticate resolves the request to a live session via the CLI token or
-// the browser cookie.
-func (a *App) authenticate(r *http.Request) (s Session, viaCookie, ok bool) {
+// the browser cookie, checking both the per-session token hash and current
+// account AuthVersion epoch.
+func (a *App) authenticate(r *http.Request) (s Session, rawCookie string, viaCookie, ok bool) {
+	acc, err := a.readAccount()
+	if err != nil || acc == nil {
+		return Session{}, "", false, false
+	}
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-		sid, ok := a.auth.ParseToken(strings.TrimSpace(h[7:]))
+		sid, secret, ok := a.auth.ParseToken(strings.TrimSpace(h[7:]))
 		if !ok {
-			return Session{}, false, false
+			return Session{}, "", false, false
 		}
 		s, ok = a.sess.Get(sid)
-		return s, false, ok && s.Kind == "cli"
+		valid := ok && s.Kind == "cli" && s.AuthVersion == acc.AuthVersion && verifySessionSecret("cli", sid, secret, s.TokenHash)
+		return s, "", false, valid
 	}
 	c, err := r.Cookie(cookieName)
 	if err != nil {
-		return Session{}, false, false
+		return Session{}, "", false, false
 	}
-	sid, ok := a.auth.ParseCookie(c.Value)
+	sid, secret, ok := a.auth.ParseCookie(c.Value)
 	if !ok {
-		return Session{}, true, false
+		return Session{}, "", true, false
 	}
 	s, ok = a.sess.Get(sid)
-	return s, true, ok && s.Kind == "web"
+	valid := ok && s.Kind == "web" && s.AuthVersion == acc.AuthVersion && verifySessionSecret("web", sid, secret, s.TokenHash)
+	return s, c.Value, true, valid
 }
 
 func (a *App) requireAuth(h http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s, viaCookie, ok := a.authenticate(r)
+		s, rawCookie, viaCookie, ok := a.authenticate(r)
 		if !ok {
 			if viaCookie {
 				clearCookie(w) // signed out elsewhere: drop the dead cookie
@@ -537,7 +580,7 @@ func (a *App) requireAuth(h http.HandlerFunc) http.Handler {
 		}
 		a.sess.Touch(s.ID, a.clientIP(r))
 		if viaCookie && nowMs()-s.Renewed > cookieRenew.Milliseconds() {
-			a.setCookie(w, s.ID)
+			a.setCookie(w, rawCookie)
 			a.sess.MarkRenewed(s.ID)
 		}
 		h(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, s)))
@@ -558,11 +601,18 @@ func (a *App) prelogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) login(w http.ResponseWriter, r *http.Request) {
+	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+		httpErr(w, http.StatusForbidden, "cross-site login rejected")
+		return
+	}
 	ip := a.clientIP(r)
-	if !a.auth.LoginAllowed(ip) {
+	if !a.auth.BeginLogin(ip) {
 		httpErr(w, http.StatusTooManyRequests, "too many attempts")
 		return
 	}
+	var loginFailed, loginOK bool
+	defer func() { a.auth.EndLogin(ip, loginFailed, loginOK) }()
+
 	var req struct {
 		Auth   string `json:"auth"`
 		Client string `json:"client"`
@@ -571,22 +621,7 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, 4096, &req) {
 		return
 	}
-	acc, err := a.readAccount()
-	if err != nil {
-		serverErr(w, "read account", err)
-		return
-	}
-	if acc == nil {
-		httpErr(w, 503, "not initialised")
-		return
-	}
-	if !acc.authOK(req.Auth) {
-		a.auth.LoginFailed(ip)
-		slog.Warn("login failed", "ip", ip)
-		httpErr(w, http.StatusUnauthorized, "wrong password")
-		return
-	}
-	a.auth.LoginOK(ip)
+
 	kind := "web"
 	if req.Client == "cli" {
 		kind = "cli"
@@ -595,29 +630,52 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = "未命名设备"
 	}
-	s, err := a.sess.Create(kind, name, cleanLabel(r.UserAgent(), 200), ip)
+
+	// Hold vmu.RLock across account read, auth check, and session creation so
+	// changePassword (which holds vmu.Lock) can never race with an old-password login.
+	a.vmu.RLock()
+	acc, err := a.readAccount()
+	if err != nil {
+		a.vmu.RUnlock()
+		serverErr(w, "read account", err)
+		return
+	}
+	if acc == nil {
+		a.vmu.RUnlock()
+		httpErr(w, 503, "not initialised")
+		return
+	}
+	if !acc.authOK(req.Auth) {
+		a.vmu.RUnlock()
+		loginFailed = true
+		slog.Warn("login failed", "ip", ip)
+		httpErr(w, http.StatusUnauthorized, "wrong password")
+		return
+	}
+	s, secret, err := a.sess.Create(kind, name, cleanLabel(r.UserAgent(), 200), ip, acc.AuthVersion)
+	a.vmu.RUnlock()
 	if err != nil {
 		serverErr(w, "create session", err)
 		return
 	}
+	loginOK = true
 	slog.Info("login", "ip", ip, "kind", kind, "device", name)
 	resp := map[string]string{"sid": s.ID, "wrapped": acc.Wrapped}
 	if kind == "cli" {
-		resp["token"] = a.auth.TokenValue(s.ID)
+		resp["token"] = a.auth.TokenValue(s.ID, secret)
 	} else {
-		a.setCookie(w, s.ID)
+		a.setCookie(w, a.auth.CookieValue(s.ID, secret))
 	}
 	writeJSON(w, 200, resp)
 }
 
 func (a *App) signOut(ids ...string) error {
 	gone, err := a.sess.Delete(ids...)
-	if err != nil {
-		return err
+	if len(gone) > 0 {
+		a.hub.CloseSessions(gone...)
+		a.ups.AbortSession(gone...)
 	}
-	a.hub.CloseSessions(gone...)
-	a.ups.AbortSession(gone...)
-	return nil
+	return err
 }
 
 func (a *App) logout(w http.ResponseWriter, r *http.Request) {
@@ -689,17 +747,16 @@ func (a *App) deleteSession(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) revokeOthers(w http.ResponseWriter, r *http.Request) {
 	cur := sessOf(r).ID
-	var ids []string
-	for _, s := range a.sess.List() {
-		if s.ID != cur {
-			ids = append(ids, s.ID)
-		}
+	gone, err := a.sess.DeleteExcept(cur)
+	if len(gone) > 0 {
+		a.hub.CloseSessions(gone...)
+		a.ups.AbortSession(gone...)
 	}
-	if err := a.signOut(ids...); err != nil {
+	if err != nil {
 		serverErr(w, "revoke others", err)
 		return
 	}
-	writeJSON(w, 200, map[string]int{"signedOut": len(ids)})
+	writeJSON(w, 200, map[string]int{"signedOut": len(gone)})
 }
 
 // ---------- account ----------
@@ -714,13 +771,17 @@ func (a *App) getAccount(w http.ResponseWriter, r *http.Request) {
 }
 
 // changePassword stores a new salt, auth hash and re-wrapped data key, all
-// computed on the device. Every other device is signed out.
+// computed on the device. Every other device is signed out, AuthVersion is
+// incremented, and the surviving session's credential is rotated.
 func (a *App) changePassword(w http.ResponseWriter, r *http.Request) {
 	ip := a.clientIP(r)
-	if !a.auth.LoginAllowed(ip) {
+	if !a.auth.BeginLogin(ip) {
 		httpErr(w, http.StatusTooManyRequests, "too many attempts")
 		return
 	}
+	var loginFailed, loginOK bool
+	defer func() { a.auth.EndLogin(ip, loginFailed, loginOK) }()
+
 	var req struct {
 		Auth    string `json:"auth"`
 		NewAuth string `json:"newAuth"`
@@ -741,6 +802,7 @@ func (a *App) changePassword(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 400, "bad wrapped key")
 		return
 	}
+	cur := sessOf(r)
 	a.vmu.Lock()
 	defer a.vmu.Unlock()
 	acc, err := a.readAccount()
@@ -748,30 +810,40 @@ func (a *App) changePassword(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 500, "account unavailable")
 		return
 	}
+	// Ensure this session wasn't already invalidated by a concurrent password change.
+	if live, ok := a.sess.Get(cur.ID); !ok || live.AuthVersion != acc.AuthVersion {
+		httpErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
 	if !acc.authOK(req.Auth) {
-		a.auth.LoginFailed(ip)
+		loginFailed = true
 		httpErr(w, http.StatusUnauthorized, "wrong password")
 		return
 	}
-	a.auth.LoginOK(ip)
+	loginOK = true
 	acc.Salt, acc.Iter, acc.AuthHash, acc.Wrapped, acc.Changed = req.Salt, req.Iter, newHash, req.Wrapped, nowMs()
+	acc.AuthVersion++
 	if err := a.writeAccount(acc); err != nil {
 		serverErr(w, "write account", err)
 		return
 	}
-	cur := sessOf(r).ID
-	var others []string
-	for _, s := range a.sess.List() {
-		if s.ID != cur {
-			others = append(others, s.ID)
-		}
+	kept, newSecret, others, err := a.sess.RotateAndRevokeOthers(cur.ID, acc.AuthVersion)
+	if len(others) > 0 {
+		a.hub.CloseSessions(others...)
+		a.ups.AbortSession(others...)
 	}
-	if err := a.signOut(others...); err != nil {
+	if err != nil {
 		serverErr(w, "sign out others", err)
 		return
 	}
-	slog.Warn("password changed", "by", sessOf(r).Name, "signedOut", len(others))
-	writeJSON(w, 200, map[string]int{"signedOut": len(others)})
+	resp := map[string]any{"signedOut": len(others)}
+	if kept.Kind == "web" {
+		a.setCookie(w, a.auth.CookieValue(kept.ID, newSecret))
+	} else if kept.Kind == "cli" {
+		resp["token"] = a.auth.TokenValue(kept.ID, newSecret)
+	}
+	slog.Warn("password changed", "by", cur.Name, "signedOut", len(others), "authVersion", acc.AuthVersion)
+	writeJSON(w, 200, resp)
 }
 
 // ---------- messages ----------
@@ -781,10 +853,12 @@ func (a *App) listMessages(w http.ResponseWriter, r *http.Request) {
 	before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
 	after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	if limit <= 0 || limit > 500 {
+	if limit <= 0 {
 		limit = 60
+	} else if limit > maxListLimit {
+		limit = maxListLimit
 	}
-	ms, more := a.store.List(before, after, limit)
+	ms, more := a.store.ListBounded(before, after, limit, maxListBytes)
 	writeJSON(w, 200, map[string]any{"messages": a.views(ms), "more": more})
 }
 
@@ -807,6 +881,14 @@ func (a *App) postText(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, ok := validEnvelope(req.Text, maxTextB64); !ok {
 		httpErr(w, 400, "text must be an encrypted envelope")
+		return
+	}
+	if a.store.TextBytes()+int64(len(req.Text)) > maxStoreTextBytes {
+		httpErr(w, http.StatusInsufficientStorage, "text storage limit reached")
+		return
+	}
+	if free := diskFree(a.cfg.DataDir); free >= 0 && free-a.ups.Reserved()-int64(len(req.Text)) < a.cfg.MinFree {
+		httpErr(w, http.StatusInsufficientStorage, errNoDiskSpace.Error())
 		return
 	}
 	s := sessOf(r)
@@ -893,15 +975,36 @@ func (a *App) events(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 500, "streaming unsupported")
 		return
 	}
+	s := sessOf(r)
+	ch, err := a.hub.Subscribe(s.ID)
+	if err != nil {
+		httpErr(w, http.StatusTooManyRequests, err.Error())
+		return
+	}
+	defer a.hub.Unsubscribe(ch)
+
+	// Re-check session & account epoch after subscribing so a concurrent
+	// sign-out between requireAuth and Subscribe cannot leave a live stream.
+	if live, ok := a.sess.Get(s.ID); !ok || live.AuthVersion != s.AuthVersion {
+		httpErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if acc, err := a.readAccount(); err != nil || acc == nil || acc.AuthVersion != s.AuthVersion {
+		httpErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	rc := http.NewResponseController(w)
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache, no-transform")
 	h.Set("X-Accel-Buffering", "no")
 	w.WriteHeader(200)
-	fmt.Fprintf(w, "retry: 3000\n: hello\nevent: ver\ndata: {\"build\":%q,\"version\":%q}\n\n", a.buildHash, version)
+	_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	if _, err := fmt.Fprintf(w, "retry: 3000\n: hello\nevent: ver\ndata: {\"build\":%q,\"version\":%q}\n\n", a.buildHash, version); err != nil {
+		return
+	}
 	fl.Flush()
-	ch := a.hub.Subscribe(sessOf(r).ID)
-	defer a.hub.Unsubscribe(ch)
 	t := time.NewTicker(20 * time.Second) // under Cloudflare's 100 s idle cut-off
 	defer t.Stop()
 	for {
@@ -912,11 +1015,13 @@ func (a *App) events(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
+			_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 			if _, err := w.Write(b); err != nil {
 				return
 			}
 			fl.Flush()
 		case <-t.C:
+			_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
 				return
 			}
@@ -992,7 +1097,9 @@ func (a *App) uploadChunk(w http.ResponseWriter, r *http.Request) {
 	}
 	// Server has no ReadTimeout (big bodies); bound a stalled chunk instead,
 	// allowing ~16 KB/s plus a minute.
-	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(time.Minute + time.Duration(want/16384)*time.Second))
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(time.Minute + time.Duration(want/16384)*time.Second))
+	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 	n, err := u.WriteChunk(idx, http.MaxBytesReader(w, r.Body, want), want)
 	if errors.Is(err, errUploadClosed) {
 		httpErr(w, 404, "upload not found")
@@ -1030,8 +1137,18 @@ func (a *App) uploadFinish(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	u, missing, found := a.ups.Take(r.PathValue("id"), sessOf(r).ID)
+	uploadID := r.PathValue("id")
+	sid := sessOf(r).ID
+	u, missing, found := a.ups.Take(uploadID, sid)
 	if !found {
+		// Idempotent finish retry: if the previous /finish succeeded and the
+		// response was lost in transit, return the created message instead of 404.
+		if msgID, ok := a.ups.GetFinished(uploadID, sid); ok {
+			if existing, ok := a.store.Get(msgID); ok {
+				writeJSON(w, 200, a.view(existing))
+				return
+			}
+		}
 		httpErr(w, 404, "upload not found")
 		return
 	}
@@ -1066,6 +1183,7 @@ func (a *App) uploadFinish(w http.ResponseWriter, r *http.Request) {
 		serverErr(w, "store file message", err)
 		return
 	}
+	a.ups.RecordFinished(uploadID, sid, m.ID)
 	slog.Info("file stored", "bytes", u.Size, "device", u.Device)
 	m = a.view(m)
 	a.hub.Publish("msg", m)
@@ -1110,8 +1228,9 @@ func (a *App) serveFile(w http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Type", "application/octet-stream")
 	h.Set("Content-Disposition", `attachment; filename="encrypted.bin"`)
 	h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
-	// private: Cloudflare must never cache an authenticated file at the edge.
-	h.Set("Cache-Control", "private, max-age=86400")
+	// private, no-store: neither Cloudflare nor shared browser caches should
+	// retain authenticated ciphertext chunks after logout or revocation.
+	h.Set("Cache-Control", "private, no-store")
 	http.ServeContent(w, r, "", time.UnixMilli(m.Created), f)
 }
 
@@ -1128,7 +1247,7 @@ func (a *App) serveThumb(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Cache-Control", "private, max-age=2592000, immutable")
+	w.Header().Set("Cache-Control", "private, no-store")
 	http.ServeContent(w, r, "", time.Time{}, f)
 }
 
@@ -1142,7 +1261,7 @@ var staticTypes = map[string]string{
 
 const pageCSP = "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; " +
 	"style-src 'self'; script-src 'self'; connect-src 'self'; manifest-src 'self'; " +
-	"worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+	"worker-src 'self'; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 
 func shortHash(b []byte) string {
 	sum := sha256.Sum256(b)
@@ -1333,9 +1452,11 @@ func (a *App) sweep() {
 			}
 		}
 	}
-	a.ups.Sweep(24 * time.Hour)
+	a.ups.Sweep(uploadIdleTTL)
 	if idle := a.sess.Idle(cookieTTL); len(idle) > 0 {
-		a.signOut(idle...)
+		if err := a.signOut(idle...); err != nil {
+			slog.Warn("expire idle sessions", "err", err)
+		}
 	}
 	if err := a.sess.Flush(); err != nil {
 		slog.Warn("saving sessions", "err", err)

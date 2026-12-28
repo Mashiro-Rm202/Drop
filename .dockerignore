@@ -1,0 +1,6 @@
+.git
+data
+deploy/data
+*.tmp
+*.tmp-*
+.DS_Store

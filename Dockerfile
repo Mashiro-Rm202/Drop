@@ -4,7 +4,7 @@ COPY go.mod ./
 COPY *.go ./
 COPY web ./web
 COPY cmd ./cmd
-RUN go vet ./... && GOOS=windows go vet ./cmd/drop && \
+RUN go vet ./... && GOOS=windows go vet ./cmd/drop && go test -count=1 ./... && \
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/drop . && \
     for t in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64; do \
       os=${t%/*}; arch=${t#*/}; ext=; [ "$os" = windows ] && ext=.exe; \

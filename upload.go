@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -13,7 +14,13 @@ import (
 // let a dropped connection resume. Each chunk is written straight to its offset
 // in a preallocated temp file.
 
-const maxPendingUploads = 32
+const (
+	maxPendingUploads    = 32
+	maxPendingPerSession = 8
+	uploadFinishHeadroom = maxThumb + maxMetaB64
+	maxFinishedCache     = 256
+	finishedTTL          = 15 * time.Minute
+)
 
 var (
 	errTooManyUploads = errors.New("too many unfinished uploads")
@@ -29,20 +36,49 @@ type Upload struct {
 	Chunk  int64
 	Chunks int
 
-	rw        sync.RWMutex // RLock for concurrent chunk writes; Lock to drain before close/rename
-	mu        sync.Mutex
-	received  []bool
-	count     int
-	f         *os.File
-	path      string
-	touched   time.Time
-	finishing bool
-	closed    bool
+	rw         sync.RWMutex // RLock for concurrent chunk writes; Lock to drain before close/rename
+	mu         sync.Mutex
+	received   []bool
+	count      int
+	f          *os.File
+	path       string
+	touched    time.Time
+	finishing  bool
+	closed     bool
+	closedFlag atomic.Bool
+}
+
+type cancelReader struct {
+	r      io.Reader
+	closed *atomic.Bool
+}
+
+func (c *cancelReader) Read(p []byte) (int, error) {
+	if c.closed.Load() {
+		return 0, errUploadClosed
+	}
+	n, err := c.r.Read(p)
+	if c.closed.Load() {
+		return 0, errUploadClosed
+	}
+	return n, err
 }
 
 func (u *Upload) chunkLen(i int) int64 {
 	start := int64(i) * u.Chunk
 	return min(u.Chunk, u.Size-start)
+}
+
+func (u *Upload) unreceivedBytes() int64 {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	var n int64
+	for i, ok := range u.received {
+		if !ok {
+			n += u.chunkLen(i)
+		}
+	}
+	return n
 }
 
 func (u *Upload) WriteChunk(i int, r io.Reader, want int64) (int64, error) {
@@ -55,7 +91,7 @@ func (u *Upload) WriteChunk(i int, r io.Reader, want int64) (int64, error) {
 	}
 	u.mu.Unlock()
 
-	n, err := io.Copy(io.NewOffsetWriter(u.f, int64(i)*u.Chunk), r)
+	n, err := io.Copy(io.NewOffsetWriter(u.f, int64(i)*u.Chunk), &cancelReader{r: r, closed: &u.closedFlag})
 	if err != nil {
 		return n, err
 	}
@@ -88,26 +124,44 @@ func (u *Upload) Received() []int {
 	return out
 }
 
-type Uploads struct {
-	mu  sync.Mutex
-	m   map[string]*Upload
-	dir string
+type finishedEntry struct {
+	sid   string
+	msgID int64
+	at    time.Time
 }
 
-func NewUploads(dir string) *Uploads { return &Uploads{m: map[string]*Upload{}, dir: dir} }
+type Uploads struct {
+	mu       sync.Mutex
+	m        map[string]*Upload
+	draining map[string]*Upload // aborted uploads still waiting for an in-flight writer to exit
+	finished map[string]finishedEntry
+	dir      string
+}
+
+func NewUploads(dir string) *Uploads {
+	return &Uploads{
+		m:        map[string]*Upload{},
+		draining: map[string]*Upload{},
+		finished: map[string]finishedEntry{},
+		dir:      dir,
+	}
+}
 
 func (us *Uploads) reservedLocked() int64 {
 	var n int64
 	for _, u := range us.m {
-		u.mu.Lock()
-		for i, ok := range u.received {
-			if !ok {
-				n += u.chunkLen(i)
-			}
-		}
-		u.mu.Unlock()
+		n += u.unreceivedBytes() + uploadFinishHeadroom
+	}
+	for _, u := range us.draining {
+		n += u.unreceivedBytes()
 	}
 	return n
+}
+
+func (us *Uploads) Reserved() int64 {
+	us.mu.Lock()
+	defer us.mu.Unlock()
+	return us.reservedLocked()
 }
 
 // Create reserves disk space atomically under us.mu and opens the sparse temp file.
@@ -117,7 +171,16 @@ func (us *Uploads) Create(sid, device string, size, chunk, minFree int64, freeSp
 	if len(us.m) >= maxPendingUploads {
 		return nil, errTooManyUploads
 	}
-	if free := freeSpace(); free >= 0 && free-us.reservedLocked()-size < minFree {
+	perSess := 0
+	for _, u := range us.m {
+		if u.SID == sid {
+			perSess++
+		}
+	}
+	if perSess >= maxPendingPerSession {
+		return nil, errTooManyUploads
+	}
+	if free := freeSpace(); free >= 0 && free-us.reservedLocked()-size-uploadFinishHeadroom < minFree {
 		return nil, errNoDiskSpace
 	}
 	id := randHex(12)
@@ -183,6 +246,42 @@ func (us *Uploads) Take(id, sid string) (*Upload, int, bool) {
 	return u, 0, true
 }
 
+// RecordFinished remembers a recently completed upload so a retried /finish
+// after a dropped HTTP response returns the already-created message idempotently.
+func (us *Uploads) RecordFinished(id, sid string, msgID int64) {
+	us.mu.Lock()
+	defer us.mu.Unlock()
+	now := time.Now()
+	for k, e := range us.finished {
+		if now.Sub(e.at) > finishedTTL {
+			delete(us.finished, k)
+		}
+	}
+	if len(us.finished) >= maxFinishedCache {
+		var oldestK string
+		var oldestAt time.Time
+		for k, e := range us.finished {
+			if oldestK == "" || e.at.Before(oldestAt) {
+				oldestK, oldestAt = k, e.at
+			}
+		}
+		if oldestK != "" {
+			delete(us.finished, oldestK)
+		}
+	}
+	us.finished[id] = finishedEntry{sid: sid, msgID: msgID, at: now}
+}
+
+func (us *Uploads) GetFinished(id, sid string) (int64, bool) {
+	us.mu.Lock()
+	defer us.mu.Unlock()
+	e, ok := us.finished[id]
+	if !ok || e.sid != sid || time.Since(e.at) > finishedTTL {
+		return 0, false
+	}
+	return e.msgID, true
+}
+
 func (us *Uploads) abortOne(id, sid string) bool {
 	us.mu.Lock()
 	u := us.m[id]
@@ -192,22 +291,31 @@ func (us *Uploads) abortOne(id, sid string) bool {
 	}
 	u.mu.Lock()
 	u.closed = true
+	u.closedFlag.Store(true)
 	u.mu.Unlock()
 	delete(us.m, id)
-	us.mu.Unlock()
 
 	// Close the file once no chunk is being written. Don't wait for a slow
-	// client's in-flight chunk here: the janitor and sign-out call this.
-	release := func() {
+	// client's in-flight chunk here: keep it in draining so disk space stays
+	// reserved until the file is actually removed.
+	if u.rw.TryLock() {
+		us.mu.Unlock()
 		u.f.Close()
 		u.rw.Unlock()
 		os.Remove(u.path)
+		return true
 	}
-	if u.rw.TryLock() {
-		release()
-	} else {
-		go func() { u.rw.Lock(); release() }()
-	}
+	us.draining[id] = u
+	us.mu.Unlock()
+	go func() {
+		u.rw.Lock()
+		u.f.Close()
+		u.rw.Unlock()
+		os.Remove(u.path)
+		us.mu.Lock()
+		delete(us.draining, id)
+		us.mu.Unlock()
+	}()
 	return true
 }
 
@@ -226,6 +334,11 @@ func (us *Uploads) AbortSession(sids ...string) {
 	for id, u := range us.m {
 		if gone[u.SID] {
 			ids = append(ids, id)
+		}
+	}
+	for id, e := range us.finished {
+		if gone[e.sid] {
+			delete(us.finished, id)
 		}
 	}
 	us.mu.Unlock()
@@ -255,6 +368,12 @@ func (us *Uploads) Sweep(maxIdle time.Duration) {
 			stale = append(stale, id)
 		}
 		u.mu.Unlock()
+	}
+	now := time.Now()
+	for id, e := range us.finished {
+		if now.Sub(e.at) > finishedTTL {
+			delete(us.finished, id)
+		}
 	}
 	us.mu.Unlock()
 	for _, id := range stale {

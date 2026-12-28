@@ -56,7 +56,26 @@ const S = {
   pageBuild: $('meta[name="drop-build"]')?.content || '',
   pendingBuild: null,
   swReg: null,
+  epoch: 0,
+  inflightMutations: 0,
 };
+
+const authChannel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('drop-auth') : null;
+if (authChannel) {
+  authChannel.addEventListener('message', e => {
+    if (e.data && e.data.type === 'logout' && S.key) {
+      showLogin('', { broadcast: false });
+    }
+  });
+}
+
+function notifySWLogout() {
+  try {
+    if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+      navigator.serviceWorker.controller.postMessage({ type: 'logout' });
+    }
+  } catch { /* ignore */ }
+}
 
 // ---------- theme ----------
 const THEME_ORDER = ['auto', 'light', 'dark'];
@@ -257,13 +276,18 @@ function show(which) {
   for (const id of ['login', 'app']) $('#' + id).hidden = id !== which;
 }
 
-function showLogin(note = '') {
+function showLogin(note = '', { broadcast = true } = {}) {
+  S.epoch++;
   stopEvents();
   S.cfg = null;
   S.key = null;
   S.sid = null;
   clearSessionState();
-  C.clearKey().catch(() => {}); // signed out: don't leave the key on this device
+  notifySWLogout();
+  if (broadcast && authChannel) {
+    try { authChannel.postMessage({ type: 'logout' }); } catch { /* ignore */ }
+  }
+  Promise.all([C.clearKey(), C.clearShares()]).catch(() => {}); // signed out: don't leave keys or stashed shares
   show('login');
   $('#loginErr').textContent = note;
   setTimeout(() => $('#password').focus(), 50);
@@ -342,6 +366,7 @@ async function prepare(m) {
 }
 
 async function enterApp() {
+  const ep = ++S.epoch;
   show('app');
   S.msgs.clear();
   S.nodes.clear();
@@ -352,12 +377,14 @@ async function enterApp() {
   try {
     res = await api('/api/messages?limit=60');
   } catch (e) {
-    if (e.status === 401) return;
+    if (e.status === 401 || S.epoch !== ep) return;
     toast('加载消息失败，正在重试…', 2500);
-    setTimeout(() => { if (S.key) enterApp(); }, 3000);
+    setTimeout(() => { if (S.key && S.epoch === ep) enterApp(); }, 3000);
     return;
   }
+  if (S.epoch !== ep || !S.key) return;
   await Promise.all(res.messages.map(prepare));
+  if (S.epoch !== ep || !S.key) return;
   ingest(res.messages);
   S.hasMore = res.more;
   renderAll();
@@ -696,14 +723,16 @@ function extClass(ext) {
 
 async function loadThumb(m, img) {
   const key = m.file.key;
+  const ep = S.epoch;
   let url = S.thumbs.get(key);
   if (!url) {
     let job = S.thumbJobs.get(key);
     if (!job) {
       job = (async () => {
-        const r = await fetch(`/t/${key}`, { credentials: 'same-origin' });
+        const r = await fetch(`/t/${key}`, { credentials: 'same-origin', cache: 'no-store' });
         if (!r.ok) throw new Error(r.status);
         const pt = await C.open(S.key, 'thumb', new Uint8Array(await r.arrayBuffer()));
+        if (S.epoch !== ep || !S.key) throw new Error('signed out');
         const u = URL.createObjectURL(new Blob([pt], { type: 'image/jpeg' }));
         S.thumbs.set(key, u);
         return u;
@@ -713,11 +742,11 @@ async function loadThumb(m, img) {
     try {
       url = await job;
     } catch {
-      img.alt = '预览加载失败';
+      if (S.epoch === ep) img.alt = '预览加载失败';
       return;
     }
   }
-  img.src = url;
+  if (S.epoch === ep) img.src = url;
 }
 
 // Without an active service worker (first visit, or a browser without one),
@@ -886,7 +915,7 @@ function confirmBtn(label, onConfirm, cls = 'act danger', armedLabel = `确认${
 
 function isImageMsg(m) {
   if (!m || m.kind !== 'file' || m.bad || !m.meta) return false;
-  const mime = (m.meta.mime || '').toLowerCase();
+  const mime = typeof m.meta.mime === 'string' ? m.meta.mime.toLowerCase() : '';
   return !!(m.file && m.file.thumb) || (mime.startsWith('image/') && C.INLINE.has(mime));
 }
 
@@ -1020,13 +1049,29 @@ async function copyText(t, doneMsg = '已复制') {
 }
 
 async function setPinned(m, pinned) {
-  try { updateMsg(await api(`/api/messages/${m.id}`, { method: 'PATCH', json: { pinned } })); }
-  catch (e) { toast('操作失败：' + e.message); }
+  const ep = S.epoch;
+  S.inflightMutations++;
+  try {
+    const upd = await api(`/api/messages/${m.id}`, { method: 'PATCH', json: { pinned } });
+    if (S.epoch === ep) updateMsg(upd);
+  }
+  catch (e) { if (S.epoch === ep) toast('操作失败：' + e.message); }
+  finally { S.inflightMutations--; }
 }
 
 async function deleteMsg(m) {
-  try { await api(`/api/messages/${m.id}`, { method: 'DELETE' }); removeMsg(m.id); }
-  catch (e) { if (e.status === 404) removeMsg(m.id); else toast('删除失败：' + e.message); }
+  const ep = S.epoch;
+  S.inflightMutations++;
+  try {
+    await api(`/api/messages/${m.id}`, { method: 'DELETE' });
+    if (S.epoch === ep) removeMsg(m.id);
+  }
+  catch (e) {
+    if (S.epoch !== ep) return;
+    if (e.status === 404) removeMsg(m.id);
+    else toast('删除失败：' + e.message);
+  }
+  finally { S.inflightMutations--; }
 }
 
 // ---------- live updates ----------
@@ -1042,35 +1087,51 @@ function stopEvents() {
 
 function startEvents() {
   stopEvents();
+  const ep = S.epoch;
   const es = new EventSource('/api/events');
   S.es = es;
-  es.onopen = () => { setStatus(true); catchUp(); };
+  es.onopen = () => { if (S.epoch !== ep) return; setStatus(true); catchUp(); };
   es.onerror = () => {
+    if (S.epoch !== ep) return;
     setStatus(false);
     if (es.readyState === EventSource.CLOSED && S.es === es) {
       // Closed for good (e.g. this device was signed out): check, then retry.
       S.es = null;
       setTimeout(async () => {
-        try { await api('/api/me'); if (!S.es && S.key) startEvents(); } catch { /* login shown on 401 */ }
+        if (S.epoch !== ep) return;
+        try { await api('/api/me'); if (!S.es && S.key && S.epoch === ep) startEvents(); } catch { /* login shown on 401 */ }
       }, 3000);
     }
   };
   es.addEventListener('ver', e => {
+    if (S.epoch !== ep) return;
     try { onServerBuild(JSON.parse(e.data).build); } catch { /* ignore */ }
   });
-  es.addEventListener('msg', async e => addMsg(await prepare(JSON.parse(e.data))));
-  es.addEventListener('upd', async e => updateMsg(await prepare(JSON.parse(e.data))));
-  es.addEventListener('del', e => removeMsg(JSON.parse(e.data).id));
+  es.addEventListener('msg', async e => {
+    const m = await prepare(JSON.parse(e.data));
+    if (S.epoch === ep && S.key) addMsg(m);
+  });
+  es.addEventListener('upd', async e => {
+    const m = await prepare(JSON.parse(e.data));
+    if (S.epoch === ep && S.key) updateMsg(m);
+  });
+  es.addEventListener('del', e => { if (S.epoch === ep && S.key) removeMsg(JSON.parse(e.data).id); });
 }
 
 let catching = false;
 async function catchUp() {
   if (catching || !S.key) return;
+  const ep = S.epoch;
   catching = true;
   try {
     for (;;) {
       const res = await api(`/api/messages?after=${S.newest}&limit=200`);
-      for (const m of res.messages) addMsg(await prepare(m));
+      if (S.epoch !== ep || !S.key) return;
+      for (const m of res.messages) {
+        const prepared = await prepare(m);
+        if (S.epoch !== ep || !S.key) return;
+        addMsg(prepared);
+      }
       if (!res.more) break;
     }
   } catch { /* next reconnect retries */ }
@@ -1090,10 +1151,13 @@ document.addEventListener('visibilitychange', () => {
 async function loadOlder() {
   const btn = $('#loadMore');
   if (btn.disabled || !S.hasMore || !S.key) return;
+  const ep = S.epoch;
   btn.disabled = true;
   try {
     const res = await api(`/api/messages?before=${S.oldest}&limit=60`);
+    if (S.epoch !== ep || !S.key) return;
     await Promise.all(res.messages.map(prepare));
+    if (S.epoch !== ep || !S.key) return;
     const el = $('#list');
     const fromBottom = el.scrollHeight - el.scrollTop;
     ingest(res.messages);
@@ -1101,7 +1165,7 @@ async function loadOlder() {
     prependOlder(res.messages);
     el.scrollTop = el.scrollHeight - fromBottom;
   } catch (e) {
-    toast('加载失败：' + e.message);
+    if (S.epoch === ep) toast('加载失败：' + e.message);
   } finally {
     btn.disabled = false;
   }
@@ -1140,14 +1204,20 @@ async function sendText(text) {
     toast('文字过长（超过 1.4 MB），请保存为文件再发送', 3500);
     return;
   }
+  const ep = S.epoch;
   if (fromInput) { input.value = ''; autosize(); syncSendState(); }
+  S.inflightMutations++;
   try {
     const m = await api('/api/text', { method: 'POST', json: { text: await C.sealText(S.key, 'text', text) } });
+    if (S.epoch !== ep) return;
     m.plain = text;
     addMsg(m, true);
   } catch (e) {
+    if (S.epoch !== ep) return;
     if (fromInput && !input.value) { input.value = text; autosize(); syncSendState(); }
     toast('发送失败：' + e.message, 3000);
+  } finally {
+    S.inflightMutations--;
   }
 }
 
@@ -1348,6 +1418,7 @@ async function makeThumb(file) {
 }
 
 async function uploadFile(p) {
+  const ep = S.epoch;
   const f = p.file;
   const CHUNK = S.cfg.chunkSize;
   const P = CHUNK - 16; // plaintext per chunk, so each encrypted chunk is exactly CHUNK
@@ -1424,6 +1495,7 @@ async function uploadFile(p) {
   const body = { meta: await C.sealText(S.key, 'meta', JSON.stringify(meta)) };
   if (p.thumb) body.thumb = C.b64e(await C.seal(S.key, 'thumb', p.thumb.data));
   const m = await withRetry(p, attempt, () => api(`/api/uploads/${p.id}/finish`, { method: 'POST', json: body }), 3);
+  if (p.cancelled || S.epoch !== ep) return;
   m.meta = meta;
   addMsg(m, true);
 }
@@ -1438,14 +1510,17 @@ function joinShare({ title = '', text = '', url = '' }, withFiles) {
 }
 
 async function processShares() {
+  const ep = S.epoch;
   if (location.search) history.replaceState(null, '', '/');
-  let items = [];
-  try { items = await C.takeShares(); } catch { return; }
-  if (!items.length) return;
+  let rows = [];
+  try { rows = await C.peekShares(); } catch { return; }
+  if (!rows.length || S.epoch !== ep || !S.key) return;
   // Any website can POST a form to /share, so shared content is only sent
-  // after the user confirms it here.
+  // after the user confirms it here, and only removed from IndexedDB once
+  // the user confirms sending or explicitly discards it (or logs out).
+  const ids = rows.map(r => r.id);
   const texts = [], files = [];
-  for (const it of items) {
+  for (const { item: it } of rows) {
     const f = it.files || [];
     const t = joinShare(it, f.length > 0);
     if (t) texts.push(t);
@@ -1458,16 +1533,21 @@ async function processShares() {
   $('#shareBar').hidden = false;
   $('#shareSend').onclick = async () => {
     $('#shareBar').hidden = true;
+    await C.deleteShares(ids).catch(() => {});
     for (const t of texts) await sendText(t);
     if (files.length) enqueue(files);
   };
-  $('#shareDrop').onclick = () => { $('#shareBar').hidden = true; toast('已丢弃'); };
+  $('#shareDrop').onclick = async () => {
+    $('#shareBar').hidden = true;
+    await C.deleteShares(ids).catch(() => {});
+    toast('已丢弃');
+  };
 }
 
 const RELOAD_GUARD_KEY = 'drop.autoReloadedBuild';
 
 function isPageIdle() {
-  if (S.uploading || S.queue.length > 0 || $('#pending').children.length > 0) return false;
+  if (S.uploading || S.inflightMutations > 0 || S.queue.length > 0 || $('#pending').children.length > 0) return false;
   if ($('#input').value.trim()) return false;
   if ($('#settings').open || $('#lightbox').open) return false;
   if (!$('#shareBar').hidden) return false;
@@ -1702,9 +1782,15 @@ $('#pwForm').addEventListener('submit', async e => {
 });
 
 $('#logout').addEventListener('click', async () => {
-  await api('/api/logout', { method: 'POST' }).catch(() => {});
+  let serverErr = null;
+  try {
+    await api('/api/logout', { method: 'POST' });
+  } catch (e) {
+    if (e.status !== 401) serverErr = e;
+  }
+  try { await Promise.all([C.clearKey(), C.clearShares()]); } catch { /* ignore */ }
   $('#settings').close();
-  showLogin();
+  showLogin(serverErr ? '本机密钥已清除，但未能通知服务器退出（网络异常），请联网后在其他设备的设置中退出此会话。' : '');
 });
 
 boot();

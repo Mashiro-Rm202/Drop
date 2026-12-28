@@ -18,7 +18,7 @@ services:
       DROP_MAX_FILE_MB: "20480"  # max size per file
       DROP_MIN_FREE_MB: "10240"  # refuse uploads below this much free disk
       DROP_CHUNK_MB: "8"         # upload chunk size; keep < 100 behind Cloudflare
-      DROP_TRUST_PROXY: "loopback,private" # trusted proxy CIDRs, or "none"
+      DROP_TRUST_PROXY: "loopback,private" # trusted proxy CIDRs, or "none"; ensure proxy overwrites X-Real-IP
       DROP_PROXY_HEADER: "X-Real-IP"       # header carrying real client IP (e.g. CF-Connecting-IP)
     volumes:
       - ./data:/data
@@ -26,3 +26,10 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     mem_limit: 512m
+    pids_limit: 128
+    stop_grace_period: 15s
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -30,19 +30,20 @@ import (
 
 const (
 	defaultIter = 600000
-	minIter     = 100_000
+	minIter     = 600_000
 	maxIter     = 10_000_000
 	maxWrapped  = 1 << 10
 )
 
 type Account struct {
-	V        int    `json:"v"`
-	Salt     string `json:"salt"`     // base64, 16 bytes
-	Iter     int    `json:"iter"`     // PBKDF2 iterations
-	AuthHash string `json:"authHash"` // base64 SHA-256 of the auth key
-	Wrapped  string `json:"wrapped"`  // data key sealed under kek (envelope, purpose "wrap")
-	Created  int64  `json:"created"`
-	Changed  int64  `json:"changed,omitempty"`
+	V           int    `json:"v"`
+	AuthVersion int64  `json:"authVersion,omitempty"`
+	Salt        string `json:"salt"`     // base64, 16 bytes
+	Iter        int    `json:"iter"`     // PBKDF2 iterations
+	AuthHash    string `json:"authHash"` // base64 SHA-256 of the auth key
+	Wrapped     string `json:"wrapped"`  // data key sealed under kek (envelope, purpose "wrap")
+	Created     int64  `json:"created"`
+	Changed     int64  `json:"changed,omitempty"`
 }
 
 func (a *App) readAccount() (*Account, error) {
@@ -156,11 +157,17 @@ func initAccount(cfg *Config, reset bool) error {
 		return errors.New("account already exists; use -reset (deletes ALL messages and files) with the server stopped")
 	}
 	if reset {
+		lock, err := acquireDirLock(cfg.DataDir)
+		if err != nil {
+			return err
+		}
+		defer lock.Release()
 		for _, p := range []string{"messages.json", "sessions.json", "account.json", "secret.key"} {
 			if err := os.Remove(filepath.Join(cfg.DataDir, p)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		}
+		cleanStaleTemps(cfg.DataDir)
 		for _, d := range []string{"files", "tmp"} {
 			if err := os.RemoveAll(filepath.Join(cfg.DataDir, d)); err != nil {
 				return err
@@ -187,7 +194,7 @@ func initAccount(cfg *Config, reset bool) error {
 		return err
 	}
 	h := sha256.Sum256(auth)
-	acc := &Account{V: 2, Salt: base64.StdEncoding.EncodeToString(salt), Iter: defaultIter,
+	acc := &Account{V: 2, AuthVersion: 1, Salt: base64.StdEncoding.EncodeToString(salt), Iter: defaultIter,
 		AuthHash: base64.StdEncoding.EncodeToString(h[:]), Wrapped: base64.StdEncoding.EncodeToString(wrapped), Created: nowMs()}
 	b, _ := json.Marshal(acc)
 	if err := writeFileAtomic(accPath, b); err != nil {

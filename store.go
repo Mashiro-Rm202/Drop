@@ -34,11 +34,12 @@ type Message struct {
 // Store keeps every message in memory and persists the whole list as one JSON
 // file, rewritten atomically on each change.
 type Store struct {
-	mu     sync.Mutex
-	path   string
-	nextID int64
-	msgs   []*Message          // ascending by ID
-	byKey  map[string]*Message // file blob key -> message
+	mu        sync.Mutex
+	path      string
+	nextID    int64
+	msgs      []*Message          // ascending by ID
+	byKey     map[string]*Message // file blob key -> message
+	textBytes int64
 }
 
 type storeFile struct {
@@ -67,11 +68,26 @@ func OpenStore(path string) (*Store, error) {
 	}
 	for _, m := range s.msgs {
 		m.Expires = 0
+		s.textBytes += msgPayloadSize(m)
 		if m.File != nil && m.File.Key != "" {
 			s.byKey[m.File.Key] = m
 		}
 	}
 	return s, nil
+}
+
+func msgPayloadSize(m *Message) int64 {
+	n := int64(len(m.Text))
+	if m.File != nil {
+		n += int64(len(m.File.Meta))
+	}
+	return n
+}
+
+func (s *Store) TextBytes() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.textBytes
 }
 
 func (s *Store) saveLocked() error {
@@ -98,6 +114,7 @@ func (s *Store) Add(m Message) (Message, error) {
 	if pm.File != nil && pm.File.Key != "" {
 		s.byKey[pm.File.Key] = pm
 	}
+	s.textBytes += msgPayloadSize(pm)
 	return m, nil
 }
 
@@ -114,20 +131,54 @@ func copyOut(ms []*Message) []Message {
 // newest `limit` messages older than `before` (0 = no bound). `more` reports
 // whether further messages exist in that direction.
 func (s *Store) List(before, after int64, limit int) ([]Message, bool) {
+	return s.ListBounded(before, after, limit, 0)
+}
+
+// ListBounded is like List, but when maxBytes > 0 it stops adding messages once
+// cumulative payload bytes would exceed maxBytes (always returning at least one
+// message if available) so large texts cannot exhaust memory on a single page.
+func (s *Store) ListBounded(before, after int64, limit int, maxBytes int64) ([]Message, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := len(s.msgs)
 	if after > 0 {
 		i := sort.Search(n, func(i int) bool { return s.msgs[i].ID > after })
 		end := min(n, i+limit)
-		return copyOut(s.msgs[i:end]), end < n
+		if maxBytes <= 0 {
+			return copyOut(s.msgs[i:end]), end < n
+		}
+		var out []*Message
+		var total int64
+		j := i
+		for ; j < end; j++ {
+			cost := msgPayloadSize(s.msgs[j]) + 256
+			if len(out) > 0 && total+cost > maxBytes {
+				break
+			}
+			out = append(out, s.msgs[j])
+			total += cost
+		}
+		return copyOut(out), j < n
 	}
 	end := n
 	if before > 0 {
 		end = sort.Search(n, func(i int) bool { return s.msgs[i].ID >= before })
 	}
 	start := max(0, end-limit)
-	return copyOut(s.msgs[start:end]), start > 0
+	if maxBytes <= 0 {
+		return copyOut(s.msgs[start:end]), start > 0
+	}
+	var total int64
+	k := end - 1
+	for ; k >= start; k-- {
+		cost := msgPayloadSize(s.msgs[k]) + 256
+		if k < end-1 && total+cost > maxBytes {
+			break
+		}
+		total += cost
+	}
+	actualStart := k + 1
+	return copyOut(s.msgs[actualStart:end]), actualStart > 0
 }
 
 func (s *Store) Snapshot() []Message {
@@ -189,6 +240,7 @@ func (s *Store) Delete(id int64) (Message, bool, error) {
 	if m.File != nil {
 		delete(s.byKey, m.File.Key)
 	}
+	s.textBytes -= msgPayloadSize(m)
 	return *m, true, nil
 }
 
@@ -222,6 +274,7 @@ func (s *Store) DeleteMany(ids []int64) ([]Message, error) {
 		return nil, err
 	}
 	for _, m := range removed {
+		s.textBytes -= msgPayloadSize(&m)
 		if m.File != nil {
 			delete(s.byKey, m.File.Key)
 		}

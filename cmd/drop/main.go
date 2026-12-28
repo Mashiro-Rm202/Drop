@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,9 +25,27 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
-const version = "2.0.0"
+const (
+	version        = "2.0.0"
+	minCLIChunk    = 64 << 10       // 64 KiB
+	maxCLIChunk    = 90 << 20       // 90 MiB (matches server ceiling)
+	maxCLIMaxFile  = 1 << 50        // 1 PiB sanity cap
+	maxFileChunks  = 1_000_000      // prevents pathological chunk counts
+	maxAPIRespSize = 32 << 20       // 32 MiB max JSON API response
+	maxListPages   = 500            // prevents infinite pagination loops
+	apiCallTimeout = 2 * time.Minute
+)
+
+var (
+	uploadIDRe = regexp.MustCompile(`^[0-9a-f]{16,64}$`)
+	fileKeyRe  = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	ansiCSIRe  = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	ansiOSCRe  = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+)
 
 const usage = `drop —— 端到端加密地在自己的设备间传文字和文件
 
@@ -86,34 +105,45 @@ func saveConfig(c *Config) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := p + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(dir, "config.json.tmp-*")
 	if err != nil {
 		return err
 	}
-	_ = f.Chmod(0o600)
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return err
+	}
 	if _, err := f.Write(b); err != nil {
 		f.Close()
-		os.Remove(tmp)
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		f.Close()
-		os.Remove(tmp)
 		return err
 	}
 	if err := f.Close(); err != nil {
-		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, p)
+	if err := os.Rename(tmp, p); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // ---------- HTTP ----------
@@ -134,7 +164,7 @@ func (e *apiError) Error() string {
 	case e.Msg == "too many attempts":
 		return "尝试次数过多，请 15 分钟后再试"
 	}
-	return fmt.Sprintf("服务器返回 %d: %s", e.Status, e.Msg)
+	return fmt.Sprintf("服务器返回 %d: %s", e.Status, termLine(e.Msg, 200))
 }
 
 type Client struct {
@@ -194,9 +224,16 @@ func (c *Client) doCtx(ctx context.Context, method, path string, body io.Reader,
 		var e struct {
 			Error string `json:"error"`
 		}
-		msg := strings.TrimSpace(string(b))
+		var msg string
 		if json.Unmarshal(b, &e) == nil && e.Error != "" {
 			msg = e.Error
+		} else {
+			raw := strings.TrimSpace(string(b))
+			if strings.HasPrefix(strings.ToLower(raw), "<!doctype") || strings.HasPrefix(strings.ToLower(raw), "<html") {
+				msg = resp.Status
+			} else {
+				msg = termLine(raw, 160)
+			}
 		}
 		return nil, &apiError{resp.StatusCode, msg}
 	}
@@ -215,7 +252,9 @@ func (c *Client) call(method, path string, in, out any) (bool, error) {
 		}
 		body, ctype = bytes.NewReader(b), "application/json"
 	}
-	resp, err := c.do(method, path, body, ctype)
+	ctx, cancel := context.WithTimeout(context.Background(), apiCallTimeout)
+	defer cancel()
+	resp, err := c.doCtx(ctx, method, path, body, ctype)
 	if err != nil {
 		return false, err
 	}
@@ -223,11 +262,22 @@ func (c *Client) call(method, path string, in, out any) (bool, error) {
 	if resp.StatusCode == http.StatusNoContent {
 		return false, nil
 	}
+	mediaType, _, mErr := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if mErr != nil || mediaType != "application/json" {
+		return false, fmt.Errorf("服务器返回了非 JSON 响应 (HTTP %d)，可能被代理或登录页拦截", resp.StatusCode)
+	}
+	limited := io.LimitReader(resp.Body, maxAPIRespSize)
 	if out == nil {
-		io.Copy(io.Discard, resp.Body)
+		var raw json.RawMessage
+		if err := json.NewDecoder(limited).Decode(&raw); err != nil {
+			return false, fmt.Errorf("服务器返回了无效 JSON: %w", err)
+		}
 		return true, nil
 	}
-	return true, json.NewDecoder(resp.Body).Decode(out)
+	if err := json.NewDecoder(limited).Decode(out); err != nil {
+		return false, fmt.Errorf("解析服务器响应失败: %w", err)
+	}
+	return true, nil
 }
 
 type Me struct {
@@ -263,12 +313,17 @@ type FileMeta struct {
 	H     int    `json:"h,omitempty"`
 }
 
-// connect loads the saved login.
+// connect loads the saved login and re-validates the configured URL.
 func connect() (*Client, *Config, error) {
 	cfg, err := loadConfig()
 	if err != nil {
 		return nil, nil, err
 	}
+	base, err := normalizeURL(cfg.URL)
+	if err != nil {
+		return nil, nil, fmt.Errorf("配置里的服务器网址无效: %w", err)
+	}
+	cfg.URL = base
 	c := newClient(cfg.URL, cfg.Token)
 	if c.key, err = base64.StdEncoding.DecodeString(cfg.Key); err != nil || len(c.key) != 32 {
 		return nil, nil, errors.New("配置里的密钥损坏，请重新运行 drop login")
@@ -445,16 +500,25 @@ func login(args []string) error {
 
 func logout() error {
 	cfg, err := loadConfig()
+	var serverErr error
 	if err == nil {
-		if _, err := newClient(cfg.URL, cfg.Token).call("POST", "/api/logout", nil, nil); err != nil {
-			fmt.Fprintln(os.Stderr, "提示: 服务器上的退出没有成功:", err)
+		if base, uerr := normalizeURL(cfg.URL); uerr == nil {
+			if _, cerr := newClient(base, cfg.Token).call("POST", "/api/logout", nil, nil); cerr != nil {
+				var ae *apiError
+				if !errors.As(cerr, &ae) || ae.Status != 401 {
+					serverErr = cerr
+				}
+			}
 		}
 	}
 	p, _ := configPath()
 	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	fmt.Fprintln(os.Stderr, "已退出，本机密钥已删除。")
+	if serverErr != nil {
+		fmt.Fprintln(os.Stderr, "警告: 未能通知服务器退出，该会话可能仍在线（请在网页设置中手动退出）:", serverErr)
+	}
+	fmt.Fprintln(os.Stderr, "本机密钥已删除。")
 	return nil
 }
 
@@ -512,7 +576,7 @@ func pullText() error {
 	if err := clipCopy(s); err != nil {
 		fmt.Fprintln(os.Stderr, "（复制到剪贴板失败:", err, "）")
 	} else {
-		fmt.Fprintf(os.Stderr, "已复制到剪贴板（来自 %s，%s）\n", m.Device, time.UnixMilli(m.Created).Format("01-02 15:04"))
+		fmt.Fprintf(os.Stderr, "已复制到剪贴板（来自 %s，%s）\n", termLine(m.Device, 64), time.UnixMilli(m.Created).Format("01-02 15:04"))
 	}
 	return nil
 }
@@ -646,7 +710,20 @@ func retryCtx(ctx context.Context, fn func() error) error {
 	return err
 }
 
+func validateServerUploadParams(me Me) error {
+	if me.ChunkSize < minCLIChunk || me.ChunkSize > maxCLIChunk {
+		return fmt.Errorf("服务器返回的 chunkSize 异常 (%d)", me.ChunkSize)
+	}
+	if me.MaxFile <= 0 || me.MaxFile > maxCLIMaxFile {
+		return fmt.Errorf("服务器返回的 maxFile 异常 (%d)", me.MaxFile)
+	}
+	return nil
+}
+
 func uploadFile(c *Client, me Me, path string) error {
+	if err := validateServerUploadParams(me); err != nil {
+		return err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -658,13 +735,22 @@ func uploadFile(c *Client, me Me, path string) error {
 	}
 	size := st.Size()
 	name := filepath.Base(path)
-	if size > me.MaxFile {
+	if size < 0 || size > me.MaxFile {
 		return fmt.Errorf("超过单个文件上限 %s", fmtSize(me.MaxFile))
 	}
 	P := me.ChunkSize - 16
-	n := int(max(1, (size+P-1)/P))
+	n64 := int64(1)
+	if size > 0 {
+		n64 = (size-1)/P + 1
+	}
+	if n64 < 1 || n64 > maxFileChunks {
+		return fmt.Errorf("文件分块数量异常 (%d)", n64)
+	}
+	n := int(n64)
 	base := make([]byte, 12)
-	rand.Read(base)
+	if _, err := rand.Read(base); err != nil {
+		return err
+	}
 	g, err := newGCM(c.key)
 	if err != nil {
 		return err
@@ -675,8 +761,11 @@ func uploadFile(c *Client, me Me, path string) error {
 		ChunkSize int64  `json:"chunkSize"`
 		Chunks    int    `json:"chunks"`
 	}
-	if _, err := c.call("POST", "/api/uploads", map[string]int64{"size": size + 16*int64(n)}, &up); err != nil {
+	if _, err := c.call("POST", "/api/uploads", map[string]int64{"size": size + 16*n64}, &up); err != nil {
 		return err
+	}
+	if !uploadIDRe.MatchString(up.ID) {
+		return errors.New("服务器返回的上传 ID 异常")
 	}
 	ok := false
 	defer func() {
@@ -693,15 +782,17 @@ func uploadFile(c *Client, me Me, path string) error {
 	ctx, cancel := context.WithCancel(sigCtx)
 	defer cancel()
 
-	prog := startProgress(name, size)
+	safeLabel := termLine(name, 80)
+	prog := startProgress(safeLabel, size)
 	jobs := make(chan int)
 	errc := make(chan error, 3)
+	bufSize := min(P, max(size, int64(1)))
 	var wg sync.WaitGroup
 	for w := 0; w < min(3, n); w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			buf := make([]byte, P)
+			buf := make([]byte, bufSize)
 			for i := range jobs {
 				if ctx.Err() != nil {
 					return
@@ -773,35 +864,57 @@ feed:
 	}
 	ok = true
 	secs := time.Since(prog.start).Seconds()
-	fmt.Fprintf(os.Stderr, "已发送 %s（%s，%.1f 秒）\n", name, fmtSize(size), secs)
+	fmt.Fprintf(os.Stderr, "已发送 %s（%s，%.1f 秒）\n", safeLabel, fmtSize(size), secs)
 	return nil
 }
 
 // ---------- files in ----------
 
-// termSafe drops control characters (ESC etc.) except newline and tab.
+// termSafe strips ANSI escape sequences, control characters (except newline
+// and tab), and Unicode format/bidi characters before printing to a terminal.
 func termSafe(s string) string {
+	s = ansiOSCRe.ReplaceAllString(s, "")
+	s = ansiCSIRe.ReplaceAllString(s, "")
 	return strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\t' {
 			return r
 		}
-		if r < 0x20 || (r >= 0x7f && r <= 0x9f) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) || unicode.Is(unicode.Cf, r) || r == 0x2028 || r == 0x2029 {
 			return -1
 		}
 		return r
 	}, s)
 }
 
-var winReserved = regexp.MustCompile(`(?i)^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$`)
+// termLine sanitizes a single-line server- or file-derived string for stderr.
+func termLine(s string, maxRunes int) string {
+	s = ansiOSCRe.ReplaceAllString(s, "")
+	s = ansiCSIRe.ReplaceAllString(s, "")
+	s = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) || unicode.Is(unicode.Cf, r) || r == 0x2028 || r == 0x2029 {
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.TrimSpace(s)
+	if maxRunes > 0 && utf8.RuneCountInString(s) > maxRunes {
+		s = string([]rune(s)[:maxRunes]) + "…"
+	}
+	return s
+}
+
+var winReserved = regexp.MustCompile(`(?i)^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|COM[0-9]|LPT[0-9])$`)
 
 // safeName makes a received name safe to create in the current directory on
-// any OS.
+// any OS, respecting both rune and UTF-8 NAME_MAX byte limits.
 func safeName(s string) string {
 	var b strings.Builder
 	for _, r := range s {
 		switch {
-		case r < 0x20 || (r >= 0x7f && r <= 0x9f):
-		case r == 0x200b || r == 0x200e || r == 0x200f || r == 0xfeff || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069):
+		case r < 0x20 || (r >= 0x7f && r <= 0x9f) || unicode.Is(unicode.Cf, r) || r == 0x2028 || r == 0x2029:
 		case strings.ContainsRune(`/\:*?"<>|`, r):
 			b.WriteRune('_')
 		default:
@@ -809,9 +922,23 @@ func safeName(s string) string {
 		}
 	}
 	out := strings.Trim(strings.TrimSpace(b.String()), ".")
-	if r := []rune(out); len(r) > 180 {
-		out = string(r[:180])
+	// Truncate to at most 180 runes and 220 UTF-8 bytes (leaving room for suffixes
+	// like " (99).part" under NAME_MAX=255), without splitting multi-byte runes.
+	var trunc strings.Builder
+	runes, bytesUsed := 0, 0
+	for _, r := range out {
+		rl := utf8.RuneLen(r)
+		if rl < 0 {
+			continue
+		}
+		if runes >= 180 || bytesUsed+rl > 220 {
+			break
+		}
+		trunc.WriteRune(r)
+		runes++
+		bytesUsed += rl
 	}
+	out = strings.TrimRight(strings.TrimSpace(trunc.String()), ". ")
 	if stem, _, _ := strings.Cut(out, "."); stem == "" || winReserved.MatchString(strings.TrimSpace(stem)) {
 		out = "file-" + out
 	}
@@ -832,6 +959,31 @@ func uniquePath(name string) string {
 	}
 }
 
+// finalizeDownload moves tmp to dst without overwriting an existing file when
+// the filesystem supports hard links, falling back to Lstat+Rename otherwise.
+func finalizeDownload(tmp, name, dst string) (string, error) {
+	for i := 0; i < 64; i++ {
+		err := os.Link(tmp, dst)
+		if err == nil {
+			_ = os.Remove(tmp)
+			return dst, nil
+		}
+		if errors.Is(err, os.ErrExist) {
+			dst = uniquePath(name)
+			continue
+		}
+		// Filesystem does not support hard links (e.g. FAT/exFAT); fall back.
+		if _, serr := os.Lstat(dst); serr == nil {
+			dst = uniquePath(name)
+		}
+		if rerr := os.Rename(tmp, dst); rerr != nil {
+			return "", rerr
+		}
+		return dst, nil
+	}
+	return "", errors.New("无法生成唯一的目标文件名")
+}
+
 func getFiles(want int) error {
 	c, _, err := connect()
 	if err != nil {
@@ -839,7 +991,7 @@ func getFiles(want int) error {
 	}
 	var files []Message
 	before := int64(0)
-	for len(files) < want {
+	for page := 0; len(files) < want && page < maxListPages; page++ {
 		var res struct {
 			Messages []Message `json:"messages"`
 			More     bool      `json:"more"`
@@ -859,7 +1011,11 @@ func getFiles(want int) error {
 		if !res.More || len(res.Messages) == 0 {
 			break
 		}
-		before = res.Messages[0].ID
+		nextBefore := res.Messages[0].ID
+		if nextBefore <= 0 || (before > 0 && nextBefore >= before) {
+			return errors.New("服务器返回的分页数据异常")
+		}
+		before = nextBefore
 	}
 	if len(files) == 0 {
 		return errors.New("还没有文件")
@@ -878,6 +1034,9 @@ func getFiles(want int) error {
 }
 
 func download(c *Client, m Message) error {
+	if m.File == nil || !fileKeyRe.MatchString(m.File.Key) {
+		return fmt.Errorf("消息 %d: 文件标识异常", m.ID)
+	}
 	js, err := openText(c.key, "meta", m.File.Meta)
 	if err != nil {
 		return fmt.Errorf("消息 %d: %w", m.ID, err)
@@ -886,7 +1045,7 @@ func download(c *Client, m Message) error {
 	if err := json.Unmarshal([]byte(js), &meta); err != nil {
 		return err
 	}
-	if meta.Chunk <= 0 || meta.Chunk > 256<<20 || meta.N < 1 || meta.Size < 0 ||
+	if meta.Chunk <= 0 || meta.Chunk > maxCLIChunk || meta.N < 1 || meta.N > maxFileChunks || meta.Size < 0 ||
 		int64(meta.N) != max(1, (meta.Size+meta.Chunk-1)/meta.Chunk) || m.File.Size != meta.Size+16*int64(meta.N) {
 		return fmt.Errorf("消息 %d: 文件信息不一致", m.ID)
 	}
@@ -901,7 +1060,7 @@ func download(c *Client, m Message) error {
 	name := safeName(meta.Name)
 	dst := uniquePath(name)
 	tmp := dst + ".part"
-	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
@@ -917,7 +1076,7 @@ func download(c *Client, m Message) error {
 		return err
 	}
 	defer resp.Body.Close()
-	prog := startProgress(name, meta.Size)
+	prog := startProgress(termLine(name, 80), meta.Size)
 	err = decryptStream(g, base, meta, resp.Body, out, prog)
 	prog.finish()
 	if err != nil {
@@ -926,22 +1085,21 @@ func download(c *Client, m Message) error {
 	if err := out.Close(); err != nil {
 		return err
 	}
-	if _, err := os.Lstat(dst); err == nil { // taken while we were downloading
-		dst = uniquePath(name)
-	}
-	if err := os.Rename(tmp, dst); err != nil {
+	dst, err = finalizeDownload(tmp, name, dst)
+	if err != nil {
 		return err
 	}
 	ok = true
 	t := time.UnixMilli(m.Created)
 	os.Chtimes(dst, t, t)
-	fmt.Fprintf(os.Stderr, "已下载 %s（%s，来自 %s）\n", dst, fmtSize(meta.Size), m.Device)
+	fmt.Fprintf(os.Stderr, "已下载 %s（%s，来自 %s）\n", termLine(dst, 120), fmtSize(meta.Size), termLine(m.Device, 64))
 	return nil
 }
 
 func decryptStream(g cipher.AEAD, base []byte, meta FileMeta, r io.Reader, w io.Writer, prog *progress) error {
-	ct := make([]byte, meta.Chunk+16)
-	pt := make([]byte, meta.Chunk)
+	bufLen := min(meta.Chunk, max(meta.Size, int64(1)))
+	ct := make([]byte, bufLen+16)
+	pt := make([]byte, bufLen)
 	for i := 0; i < meta.N; i++ {
 		pl := min(meta.Chunk, meta.Size-int64(i)*meta.Chunk)
 		if _, err := io.ReadFull(r, ct[:pl+16]); err != nil {

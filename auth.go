@@ -1,12 +1,11 @@
 package main
 
 import (
-	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
-	"errors"
-	"os"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -26,101 +25,227 @@ const (
 	maxTrackedIPs = 4096
 )
 
-// Auth signs session IDs so a cookie or token can't be forged; whether the
-// session still exists (i.e. was not signed out) is checked in Sessions.
+// Auth handles session credential formatting/hashing and per-IP login rate
+// limiting. Sessions hold only a one-way SHA-256 hash of a 256-bit random
+// per-session secret, so a backup of DROP_DATA cannot forge live credentials.
 type Auth struct {
-	secret []byte
-
 	fmu   sync.Mutex
 	fails map[string]*failRec
 }
 
 type failRec struct {
-	n     int
-	start time.Time
+	n        int
+	inflight int
+	start    time.Time
 }
 
-func NewAuth(keyPath string) (*Auth, error) {
-	a := &Auth{fails: map[string]*failRec{}}
-	b, err := os.ReadFile(keyPath)
-	switch {
-	case err == nil && len(b) >= 32:
-		a.secret = b
-	case err == nil || errors.Is(err, os.ErrNotExist):
-		k := make([]byte, 32)
-		if _, err := rand.Read(k); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(keyPath, k, 0o600); err != nil {
-			return nil, err
-		}
-		a.secret = k
-	default:
-		return nil, err
+func NewAuth() *Auth {
+	return &Auth{fails: map[string]*failRec{}}
+}
+
+func newSessionSecret() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
 	}
-	return a, nil
+	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-func (a *Auth) mac(kind, sid string) string {
-	m := hmac.New(sha256.New, a.secret)
-	m.Write([]byte(kind + "|" + sid))
-	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
+func hashSessionSecret(kind, sid, secret string) string {
+	h := sha256.New()
+	h.Write([]byte(kind))
+	h.Write([]byte{'|'})
+	h.Write([]byte(sid))
+	h.Write([]byte{'|'})
+	h.Write([]byte(secret))
+	return base64.RawURLEncoding.EncodeToString(h.Sum(nil))
 }
 
-func (a *Auth) CookieValue(sid string) string { return sid + "." + a.mac("web", sid) }
-func (a *Auth) TokenValue(sid string) string  { return "drp_" + sid + "." + a.mac("cli", sid) }
+func verifySessionSecret(kind, sid, secret, wantHash string) bool {
+	if wantHash == "" {
+		return false
+	}
+	got := hashSessionSecret(kind, sid, secret)
+	return subtle.ConstantTimeCompare([]byte(got), []byte(wantHash)) == 1
+}
 
-func (a *Auth) parse(kind, v string) (string, bool) {
-	sid, sig, ok := strings.Cut(v, ".")
+func (a *Auth) CookieValue(sid, secret string) string { return sid + "." + secret }
+func (a *Auth) TokenValue(sid, secret string) string  { return "drp_" + sid + "." + secret }
+
+func parseCred(v string) (sid, secret string, ok bool) {
+	sid, secret, ok = strings.Cut(v, ".")
 	if !ok || !sidRe.MatchString(sid) {
-		return "", false
+		return "", "", false
 	}
-	return sid, hmac.Equal([]byte(sig), []byte(a.mac(kind, sid)))
+	b, err := base64.RawURLEncoding.DecodeString(secret)
+	if err != nil || len(b) != 32 {
+		return "", "", false
+	}
+	return sid, secret, true
 }
 
-func (a *Auth) ParseCookie(v string) (string, bool) { return a.parse("web", v) }
+func (a *Auth) ParseCookie(v string) (sid, secret string, ok bool) {
+	return parseCred(v)
+}
 
-func (a *Auth) ParseToken(v string) (string, bool) {
-	v, ok := strings.CutPrefix(v, "drp_")
+func (a *Auth) ParseToken(v string) (sid, secret string, ok bool) {
+	v, ok = strings.CutPrefix(v, "drp_")
 	if !ok {
-		return "", false
+		return "", "", false
 	}
-	return a.parse("cli", v)
+	return parseCred(v)
+}
+
+// rateLimitKey normalizes an IP for rate limiting, aggregating IPv6 addresses
+// by their /64 prefix so rotating host bits cannot bypass per-IP limits.
+func rateLimitKey(ip string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return ip
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 64).Masked().String()
+	}
+	return addr.String()
+}
+
+func (a *Auth) pruneLocked(now time.Time) {
+	for k, r := range a.fails {
+		if r.inflight == 0 && now.Sub(r.start) > loginWindow {
+			delete(a.fails, k)
+		}
+	}
+}
+
+func (a *Auth) evictOldestLocked() {
+	var oldestKey string
+	var oldestTime time.Time
+	foundIdle := false
+	for k, r := range a.fails {
+		if r.inflight == 0 {
+			if !foundIdle || r.start.Before(oldestTime) {
+				oldestKey, oldestTime = k, r.start
+				foundIdle = true
+			}
+		} else if !foundIdle && (oldestKey == "" || r.start.Before(oldestTime)) {
+			oldestKey, oldestTime = k, r.start
+		}
+	}
+	if oldestKey != "" {
+		delete(a.fails, oldestKey)
+	}
+}
+
+// BeginLogin atomically reserves one login attempt slot for ip so concurrent
+// requests cannot burst past loginMaxFails before failures are recorded.
+func (a *Auth) BeginLogin(ip string) bool {
+	a.fmu.Lock()
+	defer a.fmu.Unlock()
+	now := time.Now()
+	a.pruneLocked(now)
+	key := rateLimitKey(ip)
+	r := a.fails[key]
+	if r != nil {
+		if now.Sub(r.start) > loginWindow {
+			r.n = 0
+			r.start = now
+		}
+		if r.n+r.inflight >= loginMaxFails {
+			return false
+		}
+	} else {
+		if len(a.fails) >= maxTrackedIPs {
+			a.evictOldestLocked()
+		}
+		r = &failRec{start: now}
+		a.fails[key] = r
+	}
+	r.inflight++
+	return true
+}
+
+// EndLogin releases an attempt slot reserved by BeginLogin and records the
+// outcome (failed password, successful auth, or aborted/non-auth error).
+func (a *Auth) EndLogin(ip string, failed, ok bool) {
+	a.fmu.Lock()
+	defer a.fmu.Unlock()
+	now := time.Now()
+	key := rateLimitKey(ip)
+	r := a.fails[key]
+	if r != nil && r.inflight > 0 {
+		r.inflight--
+	}
+	if ok {
+		if r != nil {
+			if r.inflight == 0 {
+				delete(a.fails, key)
+			} else {
+				r.n = 0
+			}
+		}
+		return
+	}
+	if failed {
+		if r == nil {
+			a.pruneLocked(now)
+			if len(a.fails) >= maxTrackedIPs {
+				a.evictOldestLocked()
+			}
+			r = &failRec{start: now}
+			a.fails[key] = r
+		} else if r.n == 0 || now.Sub(r.start) > loginWindow {
+			r.start = now
+			r.n = 0
+		}
+		r.n++
+		return
+	}
+	if r != nil && r.inflight == 0 && r.n == 0 {
+		delete(a.fails, key)
+	}
 }
 
 func (a *Auth) LoginAllowed(ip string) bool {
 	a.fmu.Lock()
 	defer a.fmu.Unlock()
 	now := time.Now()
-	r := a.fails[ip]
+	r := a.fails[rateLimitKey(ip)]
 	if r == nil || now.Sub(r.start) > loginWindow {
 		return true
 	}
-	return r.n < loginMaxFails
+	return r.n+r.inflight < loginMaxFails
 }
 
 func (a *Auth) LoginFailed(ip string) {
 	a.fmu.Lock()
 	defer a.fmu.Unlock()
 	now := time.Now()
-	for k, r := range a.fails { // keep the map small
-		if now.Sub(r.start) > loginWindow {
-			delete(a.fails, k)
-		}
-	}
-	r := a.fails[ip]
+	a.pruneLocked(now)
+	key := rateLimitKey(ip)
+	r := a.fails[key]
 	if r == nil {
 		if len(a.fails) >= maxTrackedIPs {
-			return
+			a.evictOldestLocked()
 		}
 		r = &failRec{start: now}
-		a.fails[ip] = r
+		a.fails[key] = r
+	} else if now.Sub(r.start) > loginWindow {
+		r.start = now
+		r.n = 0
 	}
 	r.n++
 }
 
 func (a *Auth) LoginOK(ip string) {
 	a.fmu.Lock()
-	delete(a.fails, ip)
+	key := rateLimitKey(ip)
+	if r := a.fails[key]; r != nil {
+		if r.inflight == 0 {
+			delete(a.fails, key)
+		} else {
+			r.n = 0
+		}
+	}
 	a.fmu.Unlock()
 }

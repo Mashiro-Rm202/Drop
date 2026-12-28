@@ -19,7 +19,7 @@
 <body>
 
 <section id="login" class="login" hidden>
-  <form id="loginForm" autocomplete="on">
+  <form id="loginForm" method="post" autocomplete="on">
     <div class="login-logo">
       <img src="/icon.svg" alt="" width="60" height="60">
     </div>
@@ -27,7 +27,7 @@
     <p class="dim">端到端加密 · 在你的设备间互传文字和文件</p>
     <input type="text" name="username" value="drop" autocomplete="username" hidden>
     <div class="pw-wrap">
-      <input id="password" type="password" name="password" placeholder="输入访问密码" autocomplete="current-password" required>
+      <input id="password" type="password" placeholder="输入访问密码" autocomplete="current-password" required>
       <button class="pw-eye" type="button" data-pw-target="password" aria-label="显示密码" title="显示/隐藏密码">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
       </button>
@@ -176,8 +176,8 @@
 
   <section>
     <h3>修改密码</h3>
-    <p class="dim">修改后，除本机以外的所有设备都会退出，需要用新密码重新登录。已有的消息和文件不受影响。</p>
-    <form id="pwForm" class="pw-form" autocomplete="on">
+    <p class="dim">修改后，除本机以外的所有设备都会立即退出，本机凭证也会自动轮换。已有消息和文件不重新加密，不受影响（若怀疑旧设备已提取本地密钥，请在服务器停止后执行 <code>-reset</code>）。</p>
+    <form id="pwForm" class="pw-form" method="post" autocomplete="on">
       <input type="text" name="username" value="drop" autocomplete="username" hidden>
       <div class="pw-wrap">
         <input id="pwCur" type="password" placeholder="当前密码" autocomplete="current-password" required>

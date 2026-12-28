@@ -2,9 +2,17 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 )
+
+const (
+	maxSSETotal      = 128
+	maxSSEPerSession = 16
+)
+
+var errTooManyStreams = errors.New("too many active event streams")
 
 // Hub fans out server-sent events. A subscriber that falls behind is
 // disconnected; the client reconnects and catches up from its last ID.
@@ -15,12 +23,24 @@ type Hub struct {
 
 func NewHub() *Hub { return &Hub{subs: map[chan []byte]string{}} }
 
-func (h *Hub) Subscribe(sid string) chan []byte {
-	ch := make(chan []byte, 64)
+func (h *Hub) Subscribe(sid string) (chan []byte, error) {
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.subs) >= maxSSETotal {
+		return nil, errTooManyStreams
+	}
+	perSess := 0
+	for _, existing := range h.subs {
+		if existing == sid {
+			perSess++
+		}
+	}
+	if perSess >= maxSSEPerSession {
+		return nil, errTooManyStreams
+	}
+	ch := make(chan []byte, 64)
 	h.subs[ch] = sid
-	h.mu.Unlock()
-	return ch
+	return ch, nil
 }
 
 func (h *Hub) Unsubscribe(ch chan []byte) {
@@ -53,6 +73,9 @@ func (h *Hub) Publish(event string, v any) {
 // CloseSessions drops the live streams of signed-out sessions; their
 // reconnect then fails with 401.
 func (h *Hub) CloseSessions(ids ...string) {
+	if len(ids) == 0 {
+		return
+	}
 	gone := map[string]bool{}
 	for _, id := range ids {
 		gone[id] = true
@@ -64,5 +87,15 @@ func (h *Hub) CloseSessions(ids ...string) {
 			delete(h.subs, ch)
 			close(ch)
 		}
+	}
+}
+
+// CloseAll drops all active streams (used on graceful server shutdown).
+func (h *Hub) CloseAll() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for ch := range h.subs {
+		delete(h.subs, ch)
+		close(ch)
 	}
 }

@@ -17,7 +17,7 @@ const DropCrypto = (() => {
   const te = new TextEncoder();
   const td = new TextDecoder();
   const ITER = 600000;
-  const MIN_ITER = 100000;
+  const MIN_ITER = 600000;
   const MAX_ITER = 10000000;
 
   const b64e = u8 => {
@@ -132,26 +132,94 @@ const DropCrypto = (() => {
       d.close();
     }
   }
+  const MAX_SHARES = 20;
+  const SHARE_TTL_MS = 24 * 3600 * 1000;
   const saveKey = (key, sid) => idb('keys', 'readwrite', s => s.put({ key, sid }, 'main'));
   const loadKey = () => idb('keys', 'readonly', s => s.get('main'));
   const clearKey = () => idb('keys', 'readwrite', s => s.delete('main'));
-  const stashShare = item => idb('shares', 'readwrite', s => s.add(item));
-  async function takeShares() {
+  const clearShares = () => idb('shares', 'readwrite', s => s.clear());
+
+  async function stashShare(item) {
     const d = await db();
     try {
       return await new Promise((resolve, reject) => {
         const t = d.transaction('shares', 'readwrite');
-        const items = [];
-        t.objectStore('shares').openCursor().onsuccess = e => {
+        const store = t.objectStore('shares');
+        const cutoff = Date.now() - SHARE_TTL_MS;
+        const kept = [];
+        store.openCursor().onsuccess = e => {
           const c = e.target.result;
-          if (c) { items.push(c.value); c.delete(); c.continue(); }
+          if (c) {
+            if (!c.value || typeof c.value.at !== 'number' || c.value.at < cutoff) {
+              c.delete();
+            } else {
+              kept.push(c.primaryKey);
+            }
+            c.continue();
+            return;
+          }
+          while (kept.length >= MAX_SHARES) {
+            store.delete(kept.shift());
+          }
+          store.add(item);
         };
-        t.oncomplete = () => resolve(items);
+        t.oncomplete = () => resolve();
         t.onerror = () => reject(t.error);
+        t.onabort = () => reject(t.error);
       });
     } finally {
       d.close();
     }
+  }
+
+  async function peekShares() {
+    const d = await db();
+    try {
+      return await new Promise((resolve, reject) => {
+        const t = d.transaction('shares', 'readwrite');
+        const cutoff = Date.now() - SHARE_TTL_MS;
+        const items = [];
+        t.objectStore('shares').openCursor().onsuccess = e => {
+          const c = e.target.result;
+          if (c) {
+            if (!c.value || typeof c.value.at !== 'number' || c.value.at < cutoff) {
+              c.delete();
+            } else {
+              items.push({ id: c.primaryKey, item: c.value });
+            }
+            c.continue();
+          }
+        };
+        t.oncomplete = () => resolve(items);
+        t.onerror = () => reject(t.error);
+        t.onabort = () => reject(t.error);
+      });
+    } finally {
+      d.close();
+    }
+  }
+
+  async function deleteShares(ids) {
+    if (!ids || !ids.length) return;
+    const d = await db();
+    try {
+      return await new Promise((resolve, reject) => {
+        const t = d.transaction('shares', 'readwrite');
+        const store = t.objectStore('shares');
+        for (const id of ids) store.delete(id);
+        t.oncomplete = () => resolve();
+        t.onerror = () => reject(t.error);
+        t.onabort = () => reject(t.error);
+      });
+    } finally {
+      d.close();
+    }
+  }
+
+  async function takeShares() {
+    const rows = await peekShares();
+    if (rows.length) await deleteShares(rows.map(r => r.id));
+    return rows.map(r => r.item);
   }
 
   // Types a browser may render in place. Anything else is served as a
@@ -162,21 +230,28 @@ const DropCrypto = (() => {
     'audio/aac', 'audio/flac', 'audio/webm', 'application/pdf', 'text/plain',
   ]);
 
-  // Strip control and bidi-override characters and path separators.
+  // Strip control, format, and bidi-override characters and path separators,
+  // truncating by Unicode code points so surrogate pairs are never split.
   function cleanName(name) {
-    const s = String(name || '').replace(/[\u0000-\u001f\u007f-\u009f\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
-      .replace(/[\\/]/g, '_').trim().slice(0, 180);
+    let s = String(name || '');
+    if (typeof s.normalize === 'function') s = s.normalize('NFC');
+    s = s.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, '')
+      .replace(/[\\/]/g, '_').trim();
+    s = Array.from(s).slice(0, 180).join('').trim();
     return s && s !== '.' && s !== '..' ? s : 'file';
   }
 
   function validateMeta(meta, cipherSize) {
     if (!meta || typeof meta !== 'object') return false;
-    const { size, chunk, n, nonce } = meta;
+    const { name, mime, size, chunk, n, nonce, w, h } = meta;
+    if (typeof name !== 'string' || typeof mime !== 'string' || typeof nonce !== 'string') return false;
+    if (w !== undefined && (!Number.isSafeInteger(w) || w <= 0)) return false;
+    if (h !== undefined && (!Number.isSafeInteger(h) || h <= 0)) return false;
     if (!Number.isSafeInteger(size) || size < 0) return false;
-    if (!Number.isSafeInteger(chunk) || chunk <= 0 || chunk > (256 << 20)) return false;
-    if (!Number.isSafeInteger(n) || n < 1) return false;
+    if (!Number.isSafeInteger(chunk) || (size > 0 ? chunk < 1024 : chunk <= 0) || chunk > (256 << 20)) return false;
+    if (!Number.isSafeInteger(n) || n < 1 || n > 1000000) return false;
     if (n !== Math.max(1, Math.ceil(size / chunk))) return false;
-    if (typeof cipherSize === 'number' && cipherSize !== size + 16 * n) return false;
+    if (typeof cipherSize !== 'number' || !Number.isSafeInteger(cipherSize) || cipherSize !== size + 16 * n) return false;
     try {
       if (b64d(nonce).length !== 12) return false;
     } catch {
@@ -187,6 +262,6 @@ const DropCrypto = (() => {
 
   return {
     ITER, MIN_ITER, MAX_ITER, b64e, b64d, deriveKeys, unwrapKey, rewrap, seal, open, sealText, openText, encChunk, decChunk,
-    saveKey, loadKey, clearKey, stashShare, takeShares, INLINE, cleanName, validateMeta,
+    saveKey, loadKey, clearKey, stashShare, peekShares, deleteShares, clearShares, takeShares, INLINE, cleanName, validateMeta,
   };
 })();

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -33,10 +34,15 @@ func prompt(label string) (string, error) {
 }
 
 // readSecret reads a line without echoing it when stdin is a terminal.
+// Fails closed if stdin is a TTY and echo cannot be disabled.
 func readSecret(label string) (string, error) {
 	fmt.Fprint(os.Stderr, label)
-	restore, ok := noEcho()
-	if ok {
+	if isTerminal(os.Stdin) {
+		restore, ok := noEcho()
+		if !ok {
+			fmt.Fprintln(os.Stderr)
+			return "", errors.New("无法关闭终端回显，已拒绝输入密码")
+		}
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, os.Interrupt)
 		done := make(chan struct{})
